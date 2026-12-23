@@ -9,6 +9,14 @@
 
 const PANEL_URL = chrome.runtime.getURL('panel/panel.html');
 
+// 关掉「点工具栏图标直接开侧栏」：否则点击会被 sidePanel 抢走，chrome.action.onClicked 不会触发。
+// 放在顶层（每次 Service Worker 启动都确认一次），避免 onInstalled 未跑时残留旧行为。
+try {
+  if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+  }
+} catch (e) { /* 旧版浏览器无 sidePanel */ }
+
 chrome.runtime.onInstalled.addListener(() => {
   try {
     chrome.contextMenus.create({ id: 'fo-toggle', title: '显示/隐藏 填表小精灵（Ctrl+Shift+B）', contexts: ['all'] });
@@ -16,15 +24,14 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: 'fo-sep', type: 'separator', contexts: ['all'] });
     chrome.contextMenus.create({ id: 'fo-fill', title: '⚡ 一键填充本页表单', contexts: ['all'] });
   } catch (e) { /* 重复创建忽略 */ }
-  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!tab || !tab.id) return;
-  if (info.menuItemId === 'fo-toggle') sendToTab(tab.id, { type: 'FO_TOGGLE_BALL' });
+  if (info.menuItemId === 'fo-toggle') toggleBallOnTab(tab.id);
   else if (info.menuItemId === 'fo-panel') openPanel(tab);
   else if (info.menuItemId === 'fo-fill') {
-    sendToTab(tab.id, { type: 'FO_TOGGLE_BALL' });
+    toggleBallOnTab(tab.id);
     setTimeout(() => sendToTab(tab.id, { type: 'FO_MENU_FILL' }), 350);
   }
 });
@@ -32,11 +39,11 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 chrome.commands.onCommand.addListener(async (command) => {
   if (command !== 'toggle-ball') return;
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (tab && tab.id) sendToTab(tab.id, { type: 'FO_TOGGLE_BALL' });
+  if (tab && tab.id) toggleBallOnTab(tab.id);
 });
 
 chrome.action.onClicked.addListener((tab) => {
-  if (tab && tab.id) sendToTab(tab.id, { type: 'FO_TOGGLE_BALL' });
+  if (tab && tab.id) toggleBallOnTab(tab.id);
 });
 
 // SPA 路由切换（北森/Moka 分步表单常用 pushState）→ 重新扫描
@@ -50,6 +57,62 @@ function sendToTab(tabId, msg) {
   try {
     chrome.tabs.sendMessage(tabId, msg, () => void chrome.runtime.lastError);
   } catch (e) { /* 页面不支持注入时静默 */ }
+}
+
+// 扩展「重新加载」后，已打开页面里的旧内容脚本会失联（窗口还在，但 chrome.runtime 已失效）：
+// 此时工具栏点击/快捷键发消息无人接收，悬浮球既不显示、工具栏里那颗旧的也点不动。
+// 这里先 ping 一次——没响应就按需重新注入内容脚本，再发开关消息。
+function pingTab(tabId) {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'FO_PING' }, (r) => {
+        void chrome.runtime.lastError;
+        resolve(!!(r && r.ok));
+      });
+    } catch (e) { resolve(false); }
+  });
+}
+
+function contentScriptFiles() {
+  try {
+    const cs = (chrome.runtime.getManifest().content_scripts || []).find((c) => c.js && c.js.length);
+    return cs ? cs.js : [];
+  } catch (e) { return []; }
+}
+
+const healingTabs = new Set();
+
+function healTab(tabId) {
+  if (healingTabs.has(tabId)) return Promise.resolve();
+  healingTabs.add(tabId);
+  const files = contentScriptFiles();
+  return new Promise((resolve) => {
+    // 先清掉旧脚本残留的悬浮球节点与「已加载」标记，避免注入后出现两个球
+    chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        try { delete window.__FO_LOADED__; } catch (e) { window.__FO_LOADED__ = false; }
+        ['fo-ball-host', 'fo-badge-host'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.remove();
+        });
+      }
+    }, () => {
+      void chrome.runtime.lastError;
+      if (!files.length) { healingTabs.delete(tabId); resolve(); return; }
+      chrome.scripting.executeScript({ target: { tabId }, files }, () => {
+        void chrome.runtime.lastError;
+        healingTabs.delete(tabId);
+        resolve();
+      });
+    });
+  });
+}
+
+async function toggleBallOnTab(tabId) {
+  if (await pingTab(tabId)) { sendToTab(tabId, { type: 'FO_TOGGLE_BALL' }); return; }
+  await healTab(tabId);
+  sendToTab(tabId, { type: 'FO_TOGGLE_BALL' });
 }
 
 async function openPanel(tab) {

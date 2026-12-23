@@ -7,6 +7,11 @@
   if (window.__FO_LOADED__) return;
   window.__FO_LOADED__ = true;
   var FO = window.FO;
+  var sequenceStorage = null;
+  try { sequenceStorage = window.sessionStorage; } catch (e) { /* 沙箱页面可能禁止存储 */ }
+  var fillSequence = FO.fillSequence ? FO.fillSequence.create(sequenceStorage) : null;
+  var sequenceWrites = new WeakMap();
+  var ocrLabels = new WeakMap();
 
   var state = {
     resume: FO.emptyResume(),
@@ -86,7 +91,7 @@
 
   function correctionKey(ctrl) {
     var sig = ctrlSignature(ctrl);
-    return sig ? (location.host + '::' + sig) : '';
+    return sig ? (location.host + '::' + FO.matcher.norm(ctrl.contextText || '') + '::' + sig) : '';
   }
 
   function saveCorrections() {
@@ -114,7 +119,7 @@
     var host = location.host;
     matches.forEach(function (m) {
       if (!m || !m.ctrl || !m.ctrl.el) return;
-      var rec = mem[host + '::' + ctrlSignature(m.ctrl)];
+      var rec = mem[correctionKey(m.ctrl)] || mem[host + '::' + ctrlSignature(m.ctrl)];
       if (rec && rec.key && rec.key !== m.key && isKnownKey(rec.key)) {
         m.key = rec.key;
         m.score = 1;
@@ -122,11 +127,11 @@
         m.source = 'memory';
       }
     });
-    var seen = {};
-    matches.forEach(function (m) { if (m && m.ctrl && m.ctrl.el) seen[m.ctrl.el] = true; });
+    var seen = new Set();
+    matches.forEach(function (m) { if (m && m.ctrl && m.ctrl.el) seen.add(m.ctrl.el); });
     (controls || []).forEach(function (ctrl, i) {
-      if (!ctrl || !ctrl.el || seen[ctrl.el]) return;
-      var rec = mem[host + '::' + ctrlSignature(ctrl)];
+      if (!ctrl || !ctrl.el || seen.has(ctrl.el)) return;
+      var rec = mem[correctionKey(ctrl)] || mem[host + '::' + ctrlSignature(ctrl)];
       if (!rec || !rec.key || !isKnownKey(rec.key)) return;
       matches.push({
         id: 'mem' + i,
@@ -227,6 +232,10 @@
     try { if (adapter && adapter.expandAddButtons) adapter.expandAddButtons(); } catch (e) { /* noop */ }
 
     var controls = FO.scanner.scan(document);
+    controls.forEach(function (ctrl) {
+      var label = ocrLabels.get(ctrl.el);
+      if (label) ctrl.signals.ocrText = label;
+    });
     // 适配器强映射
     if (adapter && adapter.resolveKey) {
       controls.forEach(function (c) { c.adapterKey = adapter.resolveKey(c) || ''; });
@@ -258,7 +267,10 @@
         state.matches = FO.matcher.matchAll(controls, state.resume, state.settings, predictions);
         // 本地修正记忆最后覆盖：用户手工纠正过的控件以修正结果为准
         applyCorrections(state.matches, controls);
-        state.matches.forEach(function (m) { m._resume = state.resume; m.fromOcr = false; });
+        FO.matcher.finalizeMatches(state.matches, state.resume, state.settings);
+        applyFillSequence();
+        state.ocrIdentified = controls.filter(function (ctrl) { return !!ctrl.signals.ocrText; }).length;
+        state.matches.forEach(function (m) { m._resume = state.resume; m.fromOcr = !!m.ctrl.signals.ocrText; });
         lastScanAt = Date.now();
         render();
         scanning = false;
@@ -281,7 +293,8 @@
   function render() {
     if (!state.visible) return;
     var shown = state.matches;
-    var sig = matchSignature(shown, state.totalControls, state.ocrIdentified);
+    var sig = matchSignature(shown, state.totalControls, state.ocrIdentified) +
+      (fillSequence ? '|' + JSON.stringify(fillSequence.snapshot()) : '');
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
     FO.highlight.clear();
@@ -300,12 +313,14 @@
       resumeEmpty: FO.isResumeEmpty(state.resume),
       totalControls: state.totalControls || 0,
       ocrIdentified: state.ocrIdentified || 0,
-      skipFilled: !!state.settings.skipFilled
+      skipFilled: !!state.settings.skipFilled,
+      fillProgress: fillSequence ? fillSequence.snapshot() : {}
     });
   }
 
   // ---------- 填充 ----------
   function valueFor(m) {
+    if (m.segmentMissing || m.sequenceExhausted) return '';
     var adapter = state.adapter;
     var v = FO.getResumeValue(state.resume, m.key, m.segmentIdx);
     if (!v) return '';
@@ -350,6 +365,7 @@
   }
 
   function fillMatch(m, forcedValue, segIdx) {
+    if (m.segmentMissing || (m.sequenceExhausted && forcedValue == null && segIdx == null)) return { ok: false, message: '该组经历已填完或没有对应家庭成员' };
     if (m.dateGroup) return fillDateGroupMatch(m, segIdx);
     var v = forcedValue != null ? forcedValue : valueFor(m);
     if (!v) return { ok: false, message: '简历中无值' };
@@ -375,14 +391,27 @@
    * 目的：避免整页字段在同一 tick 内写完全部值，形成明显的机器操作特征。
    * 结果计数与完成提示由队列跑完后统一汇总。
    */
+  function applyFillSequence() {
+    if (fillSequence) fillSequence.apply(state.matches, state.resume, location.origin);
+  }
+
   function fillAll() {
-    if (!state.matches.length) { FO.floatball.toast('本页没有识别到可填字段'); return; }
     if (state.filling) { FO.floatball.toast('正在填充中，请稍候…'); return; }
+    // 每次点击先重扫当前可见表单，防止刚打开的下一段仍使用旧控件列表。
+    scan();
+    if (scanning) { FO.floatball.toast('正在识别当前表单，请稍后再点击填写'); return; }
+    if (!state.matches.length) { FO.floatball.toast('本页没有识别到可填字段'); return; }
+    applyFillSequence();
     var H = FO.humanize;
-    var queue = state.matches.filter(function (m) { return m.tier === 'auto'; });
-    var confirmN = state.matches.length - queue.length;
+    var exhausted = {};
+    state.matches.forEach(function (m) {
+      if (m.sequenceExhausted) exhausted[FO.groupOf(m.key)] = true;
+    });
+    var queue = state.matches.filter(function (m) { return m.tier === 'auto' && !m.sequenceExhausted; });
+    var confirmN = state.matches.filter(function (m) { return m.tier !== 'auto' && !m.sequenceExhausted; }).length;
+    var exhaustedMsg = Object.keys(exhausted).map(function (g) { return FO.groupDef(g).label + '已全部填写'; }).join('、');
     if (!queue.length) {
-      FO.floatball.toast(confirmN ? confirmN + ' 项待确认（点橙色角标）' : '没有可自动填充的字段');
+      FO.floatball.toast(exhaustedMsg || (confirmN ? confirmN + ' 项待确认（点橙色角标）' : '没有可自动填充的字段'));
       return;
     }
 
@@ -391,6 +420,7 @@
     var token = ++state.fillToken;   // 取消令牌：clearAll / 新一轮填充都会让它失效
     var skipFilled = !!state.settings.skipFilled;
     var acc = { ok: 0, fuzzy: 0, miss: 0, skip: 0, fuzzyMsg: [] };
+    var advanced = {};
     var i = 0;
 
     function step() {
@@ -398,7 +428,11 @@
       var m = queue[i];
       i++;
       // 跳过已有内容：不覆盖用户手工填过 / 改过的值（占位选项不算有值）
-      if (skipFilled && matchHasValue(m)) {
+      var previousWrite = m.ctrl && sequenceWrites.get(m.ctrl.el);
+      var sameAutomaticValue = m.sequenceSingle && previousWrite &&
+        previousWrite.value === String(m.ctrl.el.value || m.ctrl.el.textContent || '') &&
+        previousWrite.index < m.segmentIdx;
+      if (skipFilled && matchHasValue(m) && !sameAutomaticValue) {
         acc.skip++;
         return Promise.resolve().then(step);
       }
@@ -409,12 +443,18 @@
         FO.floatball.progress('填充中 ' + i + '/' + queue.length + '：' + label);
         if (H && m.ctrl && m.ctrl.el) H.hoverInto(m.ctrl.el, state.settings);
         var r = fillMatch(m);
-        if (r && r.ok) {
-          acc.ok++;
-          if (r.fuzzy) { acc.fuzzy++; acc.fuzzyMsg.push(label); }
-        } else acc.miss++;
-        // 异步控件（下拉/逐字符）等落值；单个字段失败不阻断后续字段
-        return (r && r.promise) ? r.promise.catch(function () { /* 忽略，继续下一个 */ }) : null;
+        // 异步下拉写入成功后才计数、推进，失败的点击仍使用当前段。
+        return Promise.resolve(r && r.promise).then(function (result) {
+          if (token !== state.fillToken) return;
+          if (r && r.ok && !(result && result.ok === false)) {
+            acc.ok++;
+            if (m.sequenceSingle) {
+              advanced[FO.groupOf(m.key)] = m.segmentIdx + 1;
+              sequenceWrites.set(m.ctrl.el, { index: m.segmentIdx, value: String(m.ctrl.el.value || m.ctrl.el.textContent || '') });
+            }
+            if (r.fuzzy) { acc.fuzzy++; acc.fuzzyMsg.push(label); }
+          } else acc.miss++;
+        }).catch(function () { acc.miss++; });
       }).then(step);
     }
 
@@ -422,10 +462,15 @@
       FO.floatball.progressEnd();
       if (token !== state.fillToken) return;   // 已被 clearAll 取消，不覆盖其提示
       state.filling = false;
+      if (fillSequence) fillSequence.commit(advanced);
+      applyFillSequence();
+      render();
       // 填充期间自动重扫被挂起；结束后补一次（结果未变时 render 会自行跳过，不打断用户）
       scheduleRescan(1500);
       var msg = '已填充 ' + acc.ok + ' 项' + (acc.skip ? '，跳过已有内容 ' + acc.skip + ' 项' : '') + (confirmN ? '，' + confirmN + ' 项待确认（点橙色角标）' : '') + (acc.miss ? '，' + acc.miss + ' 项缺值' : '');
       if (acc.fuzzy) msg += '；' + acc.fuzzy + ' 项为接近匹配：' + acc.fuzzyMsg.slice(0, 2).join('、');
+      Object.keys(advanced).forEach(function (g) { msg += '；' + FO.groupDef(g).label + '本次第' + advanced[g] + '段'; });
+      if (exhaustedMsg) msg += '；' + exhaustedMsg;
       FO.floatball.toast(msg);
     });
   }
@@ -481,14 +526,18 @@
       return;
     }
     // 记录哪些控件拿到了 OCR 标签（用于在列表中标注「视觉识别」来源）
-    var ocrEls = {};
-    controls.forEach(function (c) { if (c.signals.ocrText) ocrEls[c.el] = true; });
+    var ocrEls = new Set();
+    controls.forEach(function (c) {
+      if (c.signals.ocrText) { ocrEls.add(c.el); ocrLabels.set(c.el, c.signals.ocrText); }
+    });
     state.ocrIdentified = n;
     state.matches = FO.matcher.matchAll(controls, state.resume, state.settings, null);
     applyCorrections(state.matches, controls);
+    FO.matcher.finalizeMatches(state.matches, state.resume, state.settings);
+    applyFillSequence();
     state.matches.forEach(function (m) {
       m._resume = state.resume;
-      m.fromOcr = !!ocrEls[m.ctrl.el];
+      m.fromOcr = ocrEls.has(m.ctrl.el);
     });
     // OCR 过程中悬浮球被隐藏、面板被收起；识别完成后重新展开，让用户立刻看到结果
     if (!state.visible) { state.visible = true; }
@@ -516,6 +565,14 @@
 
   // ---------- 悬浮球事件总线 ----------
   document.addEventListener('fo-fill-all', function () { fillAll(); });
+  document.addEventListener('fo-reset-sequence', function () {
+    if (state.filling) { FO.floatball.toast('请等待本次填写结束后再重置段序'); return; }
+    if (fillSequence) fillSequence.reset();
+    sequenceWrites = new WeakMap();
+    applyFillSequence();
+    render();
+    FO.floatball.toast('段序已重置，各组下次从第1段开始');
+  });
   document.addEventListener('fo-toggle-skipfilled', function (e) {
     var on = !!(e.detail && e.detail.value);
     patchSettings({ skipFilled: on });
@@ -526,6 +583,8 @@
   document.addEventListener('fo-clear-all', function () {
     state.fillToken++;              // 作废仍在跑的拟人化填充队列
     state.filling = false;
+    if (fillSequence) fillSequence.reset();
+    sequenceWrites = new WeakMap();
     FO.floatball.progressEnd();
     var n = FO.filler.clearAll();
     FO.floatball.toast(n ? '已还原 ' + n + ' 个字段' : '没有可还原的字段');
@@ -648,6 +707,7 @@
   try {
     chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
       if (!msg) return;
+      if (msg.type === 'FO_PING') { sendResponse({ ok: true }); return; }
       if (msg.type === 'FO_TOGGLE_BALL') toggleBall();
       else if (msg.type === 'FO_URL_CHANGED') scheduleRescan(500);
       else if (msg.type === 'FO_MENU_FILL') {
@@ -664,6 +724,19 @@
       } else if (msg.type === 'FO_OCR_RESULT') {
         try { applyOcr(msg); } catch (e) { FO.floatball.toast('视觉识别处理失败：' + (e && e.message)); }
       }
+    });
+  } catch (e) { /* 测试环境 */ }
+
+  try {
+    chrome.storage.onChanged.addListener(function (changes, area) {
+      if (area !== 'local' || !changes.resume) return;
+      state.fillToken++;
+      state.filling = false;
+      FO.floatball.progressEnd();
+      state.resume = FO.normalizeResume(changes.resume.newValue);
+      sequenceWrites = new WeakMap();
+      if (fillSequence) fillSequence.reset();
+      scheduleRescan(200);
     });
   } catch (e) { /* 测试环境 */ }
 
@@ -767,7 +840,8 @@
               topKeys: state.matches.slice(0, 10).map(function (m) { return m.key + '@' + m.score; }),
               settings: JSON.parse(JSON.stringify(state.settings)),
               resumeEmpty: FO.isResumeEmpty(state.resume),
-              adapter: state.adapter ? state.adapter.id : 'generic'
+              adapter: state.adapter ? state.adapter.id : 'generic',
+              fillProgress: fillSequence ? fillSequence.snapshot() : {}
             };
           }
         };

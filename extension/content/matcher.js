@@ -43,7 +43,7 @@
     // 注意：'姓名'/'电话' 等裸标签同时出现在 basicInfo 与 family 两组，
     // 由 disambiguateBySection 根据 section 上下文裁决归属，避免家庭成员字段被填成自己的。
     'family.name': ['家庭成员姓名', '成员姓名', '家人姓名', '亲属姓名', '姓名', '名字', 'member name'],
-    'family.relation': ['家庭成员关系', '成员关系', '与本人关系', '家庭关系', '关系', 'relationship'],
+    'family.relation': ['家庭成员关系', '成员关系', '与本人关系', '家庭关系', '亲属称谓', '称谓', '关系', 'relationship'],
     'family.workUnit': ['家庭成员工作单位', '成员工作单位', '工作单位', '父母单位', '单位名称', '单位', 'work unit', 'employer'],
     'family.jobTitle': ['家庭成员职务', '成员职务', '职务', '职位名称', '职位', 'job title', 'position'],
     'family.phone': ['家庭成员电话', '成员电话', '联系电话', '电话', '手机', '手机号', 'member phone'],
@@ -444,22 +444,29 @@
 
   // 明确的"他人"字段：简历里没有对应数据时，宁可留空也不要填成本人
   var OTHER_PERSON_RE = /推荐人|证明人|担保人|介绍人|监护人|紧急联系人|应急联系人/;
+  var SELF_PERSON_RE = /申请人|应聘者|候选人|学生本人|本人姓名|本人电话|本人手机/;
 
   function signalsText(ctrl) {
     var s = (ctrl && ctrl.signals) || {};
-    return [s.labelText, s.placeholder, s.ariaLabel, s.dataAttrs].join(' ');
+    return [s.labelText, s.placeholder, s.ariaLabel, s.dataAttrs, s.ocrText].join(' ');
   }
 
   var ROW_BOX_SELECTOR = 'tr,li,[class*="row"],[class*="item"],[class*="card"],[class*="member"]';
 
-  /** 行/卡片文本：含静态标签、已填值（关系列已选「父亲」时）以及下拉选项文本（关系下拉的选项含亲属称谓） */
+  /**
+   * 行/卡片文本：含静态标签、placeholder、已填值（关系列已选「父亲」时）以及下拉选项文本。
+   * 组件库（antd / 北森 wecruit 等）常把字段名只放在 placeholder 里（如「请填写称谓」「请填写工作单位」），
+   * 这些文本不在 textContent 中，必须显式采集，否则整行判断看不到「称谓/单位」等关键证据。
+   */
   function rowTextOf(box) {
     if (!box) return '';
     var t = (box.textContent || '').replace(/\s+/g, ' ');
     var els = box.querySelectorAll ? box.querySelectorAll('input,select,textarea') : [];
-    for (var i = 0; i < Math.min(els.length, 12); i++) {
+    for (var i = 0; i < Math.min(els.length, 16); i++) {
       var v = els[i].value;
       if (v && String(v).length <= 8) t += ' ' + v;
+      var ph = els[i].getAttribute && els[i].getAttribute('placeholder');
+      if (ph) t += ' ' + ph;
     }
     var sels = box.querySelectorAll ? box.querySelectorAll('select') : [];
     for (var j = 0; j < Math.min(sels.length, 4); j++) {
@@ -468,8 +475,32 @@
         t += ' ' + ((opts[k] && opts[k].text) || '');
       }
     }
-    return t.slice(0, 200);
+    return t.slice(0, 260);
   }
+
+  /**
+   * 行/卡片的家庭归属签名。用于没有亲属称谓、也没有区块标题的站点（如北森 wecruit：
+   * 家庭成员每行只有「请填写姓名 / 请填写称谓 / 请填写工作单位 / 请填写职位」，
+   * 关系是空文本输入而非常规下拉）。
+   * 判据（按强度排序）：
+   *   ① 出现亲属称谓（父亲/母亲…）——最强，直接命定；
+   *   ② 出现「称谓」——家庭/关系专属词；
+   *   ③ 同现「关系/称谓」与「单位/职务/工作」——典型家庭成员行；
+   *   ④ 同现「姓名/名字」与「关系」——人物行（本人所在行不会有「关系」字段）。
+   * 「他人」字段（紧急联系人/推荐人/担保人…）优先排除，避免把紧急联系人误当家庭成员。
+   */
+  function familyRowSignature(text) {
+    if (!text) return false;
+    if (KIN_TITLE_RE.test(text)) return true;
+    if (/紧急|应急|联系人|推荐人|证明人|担保人|监护人|介绍人/.test(text)) return false;
+    if (/称谓/.test(text)) return true;
+    if (/关系/.test(text) && /(单位|职务|职业|工作)/.test(text)) return true;
+    if (/(姓名|名字)/.test(text) && /关系/.test(text)) return true;
+    return false;
+  }
+
+  /** 行/成员卡的控件数上限：超过说明命中的是整块表单，不再当作「一行」判定 */
+  var FAMILY_ROW_MAX_CONTROLS = 16;
 
   /** 家庭成员表格：首行表头同时含「关系/称谓」与「单位/职务/工作」，且不是紧急联系人表 */
   function familyTableEl(el) {
@@ -512,23 +543,88 @@
     return box.querySelectorAll('input,select,textarea,[role="combobox"]').length;
   }
 
-  /** 该控件是否落在「家庭成员」语义区内（自身标签 / 所在表 / 所在区块标题 / 所在行） */
+  /**
+   * 本人档案区块特征：出现这些词说明该容器是「申请人基本信息区块」或把本人信息与家庭成员混在一起的
+   * 公共容器，而不是某个家庭成员的成员行（成员行一般只问 姓名 / 称谓 / 关系 / 单位 / 职务）。
+   * 注意不要包含「出生年月 / 政治面貌 / 性别」——北森等站点的家庭成员行也有这些字段。
+   */
+  var APPLICANT_BLOCK_RE = /身份证|电子邮箱|邮箱|籍贯|户籍|婚姻状况|移动电话|紧急|应急/;
+
+  /**
+   * 该控件是否落在「家庭成员」语义区内（自身标签 / 所在表 / 所在区块标题 / 所在行）。
+   *
+   * 行判定不再依赖容器 class（`ROW_BOX_SELECTOR` 只覆盖 tr/row/item/card/member，
+   * 而 antd / 北森 wecruit 会裹 4~6 层命名各异的包装 div，`:closest` 会直接跳过真正的行容器），
+   * 改为从控件向上遍历祖先，用「控件数量区间 + 行文本签名」界定：
+   *   - 找到最近的、含 >= 2 个控件的容器即视为「该字段所在的一行/一个成员卡」，就地裁决后立即停止，
+   *     不再继续上溯到更大的容器。这一点很关键：申请人的「基本信息区」与「家庭成员区」若没有各自的
+   *     包裹层，二者共用的表单容器（控件数 <= 上限）会被上溯命中，把本人字段误判为家庭成员——
+   *     申请人姓名落到 family.name、移动电话/出生日期/民族被 familyBoost 压制到待确认档；
+   *   - 该容器若含本人档案特征（身份证/邮箱/移动电话…）或控件数超过上限（整块表单），则不是成员行。
+   */
   function inFamilyContext(ctrl) {
     if (!ctrl || !ctrl.el) return false;
     var own = signalsText(ctrl) + ' ' + (ctrl.signals.optionsText || '');
-    if (EMERGENCY_RE.test(own)) return false;
+    if (EMERGENCY_RE.test(own) || OTHER_PERSON_RE.test(own) || SELF_PERSON_RE.test(own)) return false;
+    if (ctrl.familyContext) return true;
     if (KIN_TITLE_RE.test(own) || FAMILY_SECTION_RE.test(own)) return true;
+    if (FAMILY_SECTION_RE.test(ctrl.contextText || '')) return true;
     if (familyTableEl(ctrl.el)) return true;
     if (familySectionBox(ctrl.el)) return true;
-    var box = ctrl.el.closest ? ctrl.el.closest(ROW_BOX_SELECTOR) : null;
-    if (!box || box.tagName === 'TABLE') return false;
-    if (rowControlCount(box) > 8) return false; // 容器太大，不是一行/一张卡片
-    var txt = rowTextOf(box);
-    if (EMERGENCY_RE.test(txt)) return false; // 紧急联系人行不是家庭成员行
-    if (KIN_TITLE_RE.test(txt)) return true;
-    // 行内同时出现「关系/称谓」与「单位/职务」标签 —— 家庭成员行的典型结构
-    // （关系列可能是无原生 options 的自绘下拉，拿不到选项文本）
-    return /(关系|称谓)/.test(txt) && /(单位|职务|工作|职业)/.test(txt);
+
+    var cur = ctrl.el.parentElement, hops = 0;
+    while (cur && hops < 10) {
+      if (/^(BODY|HTML)$/.test(cur.tagName)) break;
+      var cnt = rowControlCount(cur);
+      if (cnt > FAMILY_ROW_MAX_CONTROLS) break; // 已上溯到整块表单
+      if (cnt >= 2) {
+        var txt = rowTextOf(cur);
+        if (EMERGENCY_RE.test(txt)) return false;
+        if (APPLICANT_BLOCK_RE.test(txt)) return false; // 本人档案/公共容器：不是成员行
+        return familyRowSignature(txt); // 只按「最近的一行」裁决，不再向上扩散
+      }
+      cur = cur.parentElement; hops++;
+    }
+    return false;
+  }
+
+  /** 同行关系下拉的亲属证据共享给姓名、单位等字段；不扩散到表单其他行。 */
+  function markFamilyContexts(controls) {
+    var familyRows = new Set();
+    controls.forEach(function (ctrl) { ctrl.familyContext = false; });
+    controls.forEach(function (ctrl) {
+      if (ctrl.rowKey && inFamilyContext(ctrl)) familyRows.add(ctrl.rowKey);
+    });
+    controls.forEach(function (ctrl) {
+      ctrl.familyContext = !!ctrl.rowKey && familyRows.has(ctrl.rowKey);
+    });
+  }
+
+  /** 只从固定标签识别亲属，不把关系下拉的全部选项或上次自动填写的值当作指定成员。 */
+  function kinshipOf(text) {
+    var aliases = [
+      ['父亲', /父亲|爸爸/], ['母亲', /母亲|妈妈/],
+      ['配偶', /配偶|妻子|丈夫|老公|老婆/], ['儿子', /儿子/], ['女儿', /女儿/]
+    ];
+    var found = aliases.filter(function (entry) { return entry[1].test(text || ''); });
+    return found.length === 1 ? found[0][0] : '';
+  }
+
+  function fixedFamilyRelation(ctrl) {
+    var own = kinshipOf(signalsText(ctrl));
+    if (own) return own;
+    var box = ctrl.el && ctrl.el.closest ? ctrl.el.closest(ROW_BOX_SELECTOR) : null;
+    for (var hop = 0; box && hop < 4; hop++) {
+      if (/^(TABLE|FORM|BODY|HTML)$/.test(box.tagName)) break;
+      if (rowControlCount(box) <= 8 && box.cloneNode) {
+        var copy = box.cloneNode(true);
+        Array.prototype.forEach.call(copy.querySelectorAll('select,input,textarea,script,style,[role="listbox"]'), function (node) { node.remove(); });
+        var relation = kinshipOf(copy.textContent || '');
+        if (relation) return relation;
+      }
+      box = box.parentElement && box.parentElement.closest ? box.parentElement.closest(ROW_BOX_SELECTOR) : null;
+    }
+    return '';
   }
 
   /** 家庭成员区内加分：family.* 抬升，其余组（尤其 basicInfo 同名裸标签）压制 */
@@ -561,17 +657,18 @@
   };
 
   /** 结构证据（行/表）足够强：直接改写命中结果，避免家庭成员的姓名/单位落到本人字段 */
-  function routeFamilyContexts(results) {
+  function routeFamilyContexts(results, settings) {
     for (var i = 0; i < results.length; i++) {
       var m = results[i];
       if (!m || !m.ctrl) continue;
       if (!inFamilyContext(m.ctrl)) continue;
       var sig = signalsText(m.ctrl);
-      if (OTHER_PERSON_RE.test(sig) || EMERGENCY_RE.test(sig)) continue; // 紧急联系人/担保人另属他处
+      if (OTHER_PERSON_RE.test(sig) || EMERGENCY_RE.test(sig) || SELF_PERSON_RE.test(sig)) continue;
       var target = FAMILY_ROUTE[m.key];
       if (!target) continue;
       m.key = target;
       m.score = Math.max(m.score, 0.9);
+      m.tier = tierOf(m.score, settings);
       m.source = 'family-context';
       if (m.candidates && m.candidates.length) {
         m.candidates = [{ key: target, score: m.score }]
@@ -792,6 +889,7 @@
    * 每个 match: { id, ctrl, key, score, tier, source, candidates: [{key, score}], segmentIdx }
    */
   FO.matcher.matchAll = function (controls, resume, settings, modelPredictions) {
+    markFamilyContexts(controls);
     // 把简历中各组的自定义字段注册进 DICT，字段名本身作为匹配关键词
     // （例如 basicInfo.wechat -> 用「微信号」去匹配页面标签）
     if (resume) {
@@ -876,7 +974,7 @@
 
     bindDateGroups(controls, results, settings);
     pairDates(controls, results);
-    routeFamilyContexts(results);
+    routeFamilyContexts(results, settings);
     assignSegments(results, resume);
 
     return results.filter(Boolean);
@@ -903,9 +1001,9 @@
     var valid = nodes.filter(Boolean);
     if (!valid.length) return null;
     if (valid.length === 1) return valid[0].parentElement || valid[0];
-    var path = ancestorPath(valid[0]);
+    var path = ancestorPath(valid[0]).reverse();
     for (var i = 1; i < valid.length; i++) {
-      var p = ancestorPath(valid[i]);
+      var p = ancestorPath(valid[i]).reverse();
       var j = 0;
       while (j < path.length && j < p.length && path[j] === p[j]) j++;
       path = path.slice(0, j);
@@ -971,8 +1069,20 @@
 
       ms.forEach(function (m, i) {
         var idx = indices[i] || 0;
+        m.pageSegmentIdx = idx;
         if (idx >= maxSeg) idx = maxSeg - 1; // 页面段数多于简历：落到最后一段，避免全挤到第 0 段
         m.segmentIdx = idx;
+        if (g === 'family') {
+          var relation = fixedFamilyRelation(m.ctrl);
+          m.familyFixedSegment = !!relation;
+          if (relation) {
+            var member = (resume && Array.isArray(resume.family) ? resume.family : []).findIndex(function (row) {
+              return kinshipOf(row.relation) === relation;
+            });
+            m.segmentMissing = member < 0;
+            if (member >= 0) m.segmentIdx = member;
+          }
+        }
       });
     });
   }
@@ -980,4 +1090,9 @@
   FO.matcher.DICT = DICT;
   FO.matcher.norm = norm;
   FO.matcher.patternScore = patternScore;
+  // 修正记忆覆盖字段后重新裁决家庭归属和分段，避免旧的本人映射覆盖亲属证据。
+  FO.matcher.finalizeMatches = function (results, resume, settings) {
+    routeFamilyContexts(results, settings);
+    assignSegments(results, resume);
+  };
 })(typeof self !== 'undefined' ? self : globalThis);

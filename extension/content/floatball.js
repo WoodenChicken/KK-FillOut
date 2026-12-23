@@ -262,6 +262,22 @@
       tip.className = 'hintbar';
       tip.textContent = '用法：先点击网页上要填的输入框 → 再点字段右侧「填写」';
       list.appendChild(tip);
+      if (FO.fillSequence) {
+        var sequenceTip = document.createElement('div');
+        sequenceTip.className = 'hintbar';
+        var progress = state.fillProgress || {};
+        var done = Object.keys(progress).map(function (g) {
+          var group = FO.groupDef(g);
+          return group ? group.label + '已填' + progress[g] + '段' : '';
+        }).filter(Boolean).join('，');
+        sequenceTip.textContent = (done || '单段经历按一键填写次数依次填写') + ' ';
+        var resetSequence = document.createElement('button');
+        resetSequence.className = 'fillbtn';
+        resetSequence.textContent = '重置段序';
+        resetSequence.addEventListener('click', function () { emit('fo-reset-sequence'); });
+        sequenceTip.appendChild(resetSequence);
+        list.appendChild(sequenceTip);
+      }
     }
 
     // 折叠状态跨 setState 重渲染保留（按分组 key 记忆）

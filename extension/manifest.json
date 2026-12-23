@@ -28,6 +28,7 @@
         "utils/schema.js",
         "utils/regions.js",
         "content/matcher.js",
+        "content/fill-sequence.js",
         "content/scanner.js",
         "content/ocr-assign.js",
         "content/filler.js",
